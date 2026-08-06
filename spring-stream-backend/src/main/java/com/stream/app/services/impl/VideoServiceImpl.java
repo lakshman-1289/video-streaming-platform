@@ -4,20 +4,19 @@ import com.stream.app.entities.Video;
 import com.stream.app.repositories.VideoRepository;
 import com.stream.app.services.VideoService;
 import jakarta.annotation.PostConstruct;
-import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Value;
+import org.springframework.http.codec.multipart.FilePart;
 import org.springframework.stereotype.Service;
 import org.springframework.util.StringUtils;
-import org.springframework.web.multipart.MultipartFile;
+import reactor.core.publisher.Flux;
+import reactor.core.publisher.Mono;
+import reactor.core.scheduler.Schedulers;
 
 import java.io.File;
 import java.io.IOException;
-import java.io.InputStream;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.Paths;
-import java.nio.file.StandardCopyOption;
-import java.util.List;
 
 @Service
 public class VideoServiceImpl implements VideoService {
@@ -28,9 +27,7 @@ public class VideoServiceImpl implements VideoService {
     @Value("${file.video.hsl}")
     String HSL_DIR;
 
-
-    private VideoRepository videoRepository;
-
+    private final VideoRepository videoRepository;
 
     public VideoServiceImpl(VideoRepository videoRepository) {
         this.videoRepository = videoRepository;
@@ -38,158 +35,98 @@ public class VideoServiceImpl implements VideoService {
 
     @PostConstruct
     public void init() {
-
-        File file = new File(DIR);
-
-
         try {
             Files.createDirectories(Paths.get(HSL_DIR));
+            Files.createDirectories(Paths.get(DIR));
+            System.out.println("Folders verified/created successfully.");
         } catch (IOException e) {
-            throw new RuntimeException(e);
+            throw new RuntimeException("Could not initialize directories", e);
         }
-
-        if (!file.exists()) {
-            file.mkdir();
-            System.out.println("Folder Created:");
-        } else {
-            System.out.println("Folder already created");
-        }
-
     }
 
     @Override
-    public Video save(Video video, MultipartFile file) {
-        // original file name
-
+    public Mono<Video> save(Video video, FilePart file) {
         try {
-
-
-            String filename = file.getOriginalFilename();
-            String contentType = file.getContentType();
-            InputStream inputStream = file.getInputStream();
-
-
-            // file path
+            String filename = file.filename();
             String cleanFileName = StringUtils.cleanPath(filename);
+            Path path = Paths.get(DIR, cleanFileName);
 
-
-            //folder path : create
-
-            String cleanFolder = StringUtils.cleanPath(DIR);
-
-
-            // folder path with  filename
-            Path path = Paths.get(cleanFolder, cleanFileName);
-
-            System.out.println(contentType);
-            System.out.println(path);
-
-            // copy file to the folder
-            Files.copy(inputStream, path, StandardCopyOption.REPLACE_EXISTING);
-
-
-            // video meta data
-
-            video.setContentType(contentType);
-            video.setFilePath(path.toString());
-            Video savedVideo = videoRepository.save(video);
-            //processing video
-            processVideo(savedVideo.getVideoId());
-
-            //delete actual video file and database entry  if exception
-
-            // metadata save
-            return savedVideo;
-
-        } catch (IOException e) {
-            e.printStackTrace();
-            throw new RuntimeException("Error in processing video ");
+            // Copy file to disk reactively and then update DB metadata
+            return file.transferTo(path)
+                    .then(Mono.defer(() -> {
+                        String contentType = file.headers().getContentType() != null 
+                                ? file.headers().getContentType().toString() 
+                                : "application/octet-stream";
+                        video.setContentType(contentType);
+                        video.setFilePath(path.toString());
+                        return videoRepository.save(video);
+                    }))
+                    .map(savedVideo -> {
+                        // Fire and forget transcoding in the background asynchronously
+                        processVideo(savedVideo.getVideoId())
+                                .subscribeOn(Schedulers.boundedElastic())
+                                .subscribe(
+                                        successId -> System.out.println("HLS transcoding completed in background for: " + successId),
+                                        err -> System.err.println("Background HLS transcoding failed: " + err.getMessage())
+                                );
+                        return savedVideo;
+                    });
+        } catch (Exception e) {
+            return Mono.error(new RuntimeException("Error in processing video upload", e));
         }
-
-
-    }
-
-
-    @Override
-    public Video get(String videoId) {
-        Video video = videoRepository.findById(videoId).orElseThrow(() -> new RuntimeException("video not found"));
-        return video;
     }
 
     @Override
-    public Video getByTitle(String title) {
-        return null;
+    public Mono<Video> get(String videoId) {
+        return videoRepository.findById(videoId)
+                .switchIfEmpty(Mono.error(new RuntimeException("video not found")));
     }
 
     @Override
-    public List<Video> getAll() {
+    public Mono<Video> getByTitle(String title) {
+        return videoRepository.findByTitle(title);
+    }
+
+    @Override
+    public Flux<Video> getAll() {
         return videoRepository.findAll();
     }
 
     @Override
-    public String processVideo(String videoId) {
+    public Mono<String> processVideo(String videoId) {
+        return this.get(videoId)
+                .flatMap(video -> Mono.fromCallable(() -> {
+                    String filePath = video.getFilePath();
+                    Path videoPath = Paths.get(filePath);
+                    Path outputPath = Paths.get(HSL_DIR, videoId);
 
-        Video video = this.get(videoId);
-        String filePath = video.getFilePath();
+                    Files.createDirectories(outputPath);
 
-        //path where to store data:
-        Path videoPath = Paths.get(filePath);
+                    // FFmpeg command
+                    String ffmpegCmd = String.format(
+                            "ffmpeg -i \"%s\" -c:v libx264 -c:a aac -strict -2 -f hls -hls_time 10 -hls_list_size 0 -hls_segment_filename \"%s/segment_%%3d.ts\" \"%s/master.m3u8\"",
+                            videoPath.toAbsolutePath(), outputPath.toAbsolutePath(), outputPath.toAbsolutePath()
+                    );
 
+                    System.out.println("Running command: " + ffmpegCmd);
 
-//        String output360p = HSL_DIR + videoId + "/360p/";
-//        String output720p = HSL_DIR + videoId + "/720p/";
-//        String output1080p = HSL_DIR + videoId + "/1080p/";
+                    // Check OS and launch appropriate process builder
+                    String os = System.getProperty("os.name").toLowerCase();
+                    ProcessBuilder processBuilder;
+                    if (os.contains("win")) {
+                        processBuilder = new ProcessBuilder("cmd.exe", "/c", ffmpegCmd);
+                    } else {
+                        processBuilder = new ProcessBuilder("/bin/bash", "-c", ffmpegCmd);
+                    }
 
-        try {
-//            Files.createDirectories(Paths.get(output360p));
-//            Files.createDirectories(Paths.get(output720p));
-//            Files.createDirectories(Paths.get(output1080p));
+                    processBuilder.inheritIO();
+                    Process process = processBuilder.start();
+                    int exit = process.waitFor();
+                    if (exit != 0) {
+                        throw new RuntimeException("video processing failed with exit code: " + exit);
+                    }
 
-            // ffmpeg command
-            Path outputPath = Paths.get(HSL_DIR, videoId);
-
-            Files.createDirectories(outputPath);
-
-
-            String ffmpegCmd = String.format(
-                    "ffmpeg -i \"%s\" -c:v libx264 -c:a aac -strict -2 -f hls -hls_time 10 -hls_list_size 0 -hls_segment_filename \"%s/segment_%%3d.ts\"  \"%s/master.m3u8\" ",
-                    videoPath, outputPath, outputPath
-            );
-
-//            StringBuilder ffmpegCmd = new StringBuilder();
-//            ffmpegCmd.append("ffmpeg  -i ")
-//                    .append(videoPath.toString())
-//                    .append(" -c:v libx264 -c:a aac")
-//                    .append(" ")
-//                    .append("-map 0:v -map 0:a -s:v:0 640x360 -b:v:0 800k ")
-//                    .append("-map 0:v -map 0:a -s:v:1 1280x720 -b:v:1 2800k ")
-//                    .append("-map 0:v -map 0:a -s:v:2 1920x1080 -b:v:2 5000k ")
-//                    .append("-var_stream_map \"v:0,a:0 v:1,a:0 v:2,a:0\" ")
-//                    .append("-master_pl_name ").append(HSL_DIR).append(videoId).append("/master.m3u8 ")
-//                    .append("-f hls -hls_time 10 -hls_list_size 0 ")
-//                    .append("-hls_segment_filename \"").append(HSL_DIR).append(videoId).append("/v%v/fileSequence%d.ts\" ")
-//                    .append("\"").append(HSL_DIR).append(videoId).append("/v%v/prog_index.m3u8\"");
-
-
-            System.out.println(ffmpegCmd);
-            //file this command
-            ProcessBuilder processBuilder = new ProcessBuilder("/bin/bash", "-c", ffmpegCmd);
-            processBuilder.inheritIO();
-            Process process = processBuilder.start();
-            int exit = process.waitFor();
-            if (exit != 0) {
-                throw new RuntimeException("video processing failed!!");
-            }
-
-            return videoId;
-
-
-        } catch (IOException ex) {
-            throw new RuntimeException("Video processing fail!!");
-        } catch (InterruptedException e) {
-            throw new RuntimeException(e);
-        }
-
-
+                    return videoId;
+                }).subscribeOn(Schedulers.boundedElastic()));
     }
 }

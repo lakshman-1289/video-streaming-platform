@@ -1,13 +1,12 @@
 package com.stream.app.entities;
 
-import jakarta.persistence.*;
-
+import org.springframework.data.annotation.Id;
+import org.springframework.data.relational.core.mapping.Table;
 
 import java.util.ArrayList;
 import java.util.List;
 
-@Entity
-@Table(name = "yt_courses")
+@Table("courses")
 public class Course {
 
     @Id
@@ -15,6 +14,5 @@ public class Course {
 
     private  String title;
 
-//    @OneToMany(mappedBy = "course")
 //    private List<Video> list=new ArrayList<>();
 }

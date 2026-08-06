@@ -2,30 +2,23 @@ package com.stream.app.services;
 
 
 import com.stream.app.entities.Video;
-import org.springframework.web.multipart.MultipartFile;
-
-import java.nio.file.Path;
-import java.util.List;
+import org.springframework.http.codec.multipart.FilePart;
+import reactor.core.publisher.Flux;
+import reactor.core.publisher.Mono;
 
 public interface VideoService {
 
-    //save  video
-    Video save(Video video, MultipartFile file);
+    // save video
+    Mono<Video> save(Video video, FilePart file);
 
-
-    // get video by  id
-    Video get(String videoId);
-
+    // get video by id
+    Mono<Video> get(String videoId);
 
     // get video by title
+    Mono<Video> getByTitle(String title);
 
-    Video getByTitle(String title);
+    Flux<Video> getAll();
 
-    List<Video> getAll();
-
-
-    //video processing
-    String processVideo(String videoId);
-
-
+    // video processing
+    Mono<String> processVideo(String videoId);
 }

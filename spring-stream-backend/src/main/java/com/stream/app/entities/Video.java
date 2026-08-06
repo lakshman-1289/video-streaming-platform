@@ -1,33 +1,41 @@
 package com.stream.app.entities;
 
-import jakarta.persistence.Entity;
-import jakarta.persistence.Id;
-import jakarta.persistence.ManyToOne;
-import jakarta.persistence.Table;
+import org.springframework.data.annotation.Id;
+import org.springframework.data.annotation.Transient;
+import org.springframework.data.relational.core.mapping.Table;
+import org.springframework.data.domain.Persistable;
 import lombok.*;
 
-@Entity
-@Table(name = "yt_videos")
+@Table("videos")
 @Getter
 @Setter
 @NoArgsConstructor
 @AllArgsConstructor
 @Builder
-public class Video {
-
+public class Video implements Persistable<String> {
 
     @Id
-    private  String videoId;
+    private String videoId;
 
-    private  String title;
+    private String title;
 
-    private  String description;
+    private String description;
 
-    private  String  contentType;
+    private String contentType;
 
-    private  String filePath;
+    private String filePath;
 
-//    @ManyToOne
-//    private  Course course;
+    @Transient
+    @Builder.Default
+    private boolean isNewEntry = true;
 
+    @Override
+    public String getId() {
+        return this.videoId;
+    }
+
+    @Override
+    public boolean isNew() {
+        return this.isNewEntry;
+    }
 }
